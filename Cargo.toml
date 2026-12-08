@@ -1,0 +1,24 @@
+[package]
+name = "app-freeze"
+version = "0.1.0"
+edition = "2024"
+description = "Freeze and restore macOS apps and game folders locally"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow"] }
+fs2 = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSBitmapImageRep", "NSGraphicsContext", "NSImage", "NSImageRep", "NSWorkspace", "objc2-core-graphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSByteCountFormatter", "NSData", "NSFormatter", "NSString"] }
+rfd = { version = "0.15", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.33"
+tempfile = "3"
+walkdir = "2"
+zstd = { version = "0.13", features = ["zstdmt"] }
