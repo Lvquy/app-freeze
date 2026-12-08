@@ -1,7 +1,6 @@
 use crate::{
-    Level, applications, default_threads, estimate_text,
+    Level, applications, default_threads,
     freeze_control::{FreezeCancelled, FreezeControl, FreezeState},
-    inventory::Inventory,
     macos, size, title,
     vault::{Entry, ICON, Vault, checked_source, is_app},
 };
@@ -67,12 +66,17 @@ struct Job {
     control: Option<Arc<FreezeControl>>,
 }
 
+struct FreezeRequest {
+    path: PathBuf,
+    parts: usize,
+    level: Level,
+}
+
 enum Work {
-    Analyze(PathBuf),
-    Freeze(PathBuf),
+    Freeze(FreezeRequest),
     Verify(String),
     FinishFreeze(String),
-    Restore(String, bool),
+    Restore(String),
 }
 
 #[derive(PartialEq, Eq)]
@@ -98,8 +102,7 @@ struct App {
     details_scan: Option<mpsc::Receiver<ScannedDetails>>,
     filter: String,
     tab: Tab,
-    level: Level,
-    confirm: Option<PathBuf>,
+    confirm: Option<FreezeRequest>,
     job: Option<Job>,
     message: Option<(bool, String)>,
 }
@@ -116,7 +119,6 @@ impl App {
             details_scan: None,
             filter: String::new(),
             tab: Tab::Ready,
-            level: Level::Balanced,
             confirm: None,
             job: None,
             message: None,
@@ -226,7 +228,6 @@ impl App {
         if self.job.is_some() {
             return;
         }
-        let level = self.level.value();
         let vault = self.vault.clone();
         let ctx = ctx.clone();
         let progress = Arc::new(Mutex::new(ProgressState {
@@ -235,7 +236,8 @@ impl App {
         }));
         let (send, receive) = mpsc::channel();
         let state = progress.clone();
-        let control = matches!(&work, Work::Freeze(_)).then(|| Arc::new(FreezeControl::default()));
+        let control = matches!(&work, Work::Freeze(_) | Work::FinishFreeze(_))
+            .then(|| Arc::new(FreezeControl::default()));
         let worker_control = control.clone();
         std::thread::spawn(move || {
             let update = |stage: &str, done, total| {
@@ -247,7 +249,7 @@ impl App {
                 progress.total = total;
                 ctx.request_repaint();
             };
-            let result = do_work(work, &vault, level, &update, worker_control.as_deref());
+            let result = do_work(work, &vault, &update, worker_control.as_deref());
             let _ = send.send(result);
             ctx.request_repaint();
         });
@@ -263,21 +265,20 @@ impl App {
 fn do_work(
     work: Work,
     path: &Path,
-    level: i32,
     progress: crate::vault::Progress<'_>,
     control: Option<&FreezeControl>,
 ) -> Result<String> {
-    if let Work::Analyze(path) = work {
-        progress("Đang lấy mẫu dữ liệu", 0, 0);
-        let path = checked_source(&path)?;
-        let estimate = Inventory::scan(&path)?.estimate(level)?;
-        return Ok(format!("{} · {}", title(&path), estimate_text(&estimate)));
-    }
     let vault = Vault::open(path)?;
     match work {
-        Work::Freeze(path) => {
-            let (entry, warning) =
-                vault.freeze(&path, level, default_threads(), progress, control)?;
+        Work::Freeze(request) => {
+            let (entry, warning) = vault.freeze_parts(
+                &request.path,
+                request.parts,
+                request.level.value(),
+                default_threads(),
+                progress,
+                control,
+            )?;
             Ok(warning.unwrap_or_else(|| {
                 format!(
                     "Đã đóng băng {}. Ước tính giải phóng {} trên ổ nguồn.",
@@ -291,14 +292,13 @@ fn do_work(
             Ok(format!("Bản lưu của {} hợp lệ.", title(&entry.original)))
         }
         Work::FinishFreeze(id) => {
-            let entry = vault.finish_freeze(&id, progress)?;
+            let entry = vault.finish_freeze(&id, progress, control)?;
             Ok(format!("Đã hoàn tất đóng băng {}.", title(&entry.original)))
         }
-        Work::Restore(id, launch) => {
-            let (entry, warning) = vault.restore(&id, launch, progress)?;
+        Work::Restore(id) => {
+            let (entry, warning) = vault.restore(&id, false, progress)?;
             Ok(warning.unwrap_or_else(|| format!("Đã khôi phục {}", entry.original.display())))
         }
-        Work::Analyze(_) => unreachable!(),
     }
 }
 
@@ -367,7 +367,7 @@ impl eframe::App for App {
                     let saved = self
                         .entries
                         .iter()
-                        .filter(|entry| !entry.original.exists() && !entry.pending_exists())
+                        .filter(|entry| entry.counts_towards_savings())
                         .fold(0u64, |sum, entry| sum.saturating_add(entry.estimated_saved));
                     metric(&mut columns[2], "Ước tính đã giải phóng", &size(saved));
                 });
@@ -385,18 +385,6 @@ impl eframe::App for App {
                     {
                         self.tab = Tab::Archived;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(idle, |ui| {
-                            egui::ComboBox::from_id_salt("zstd-level")
-                                .selected_text(self.level.label())
-                                .show_ui(ui, |ui| {
-                                    for level in Level::ALL {
-                                        ui.selectable_value(&mut self.level, level, level.label());
-                                    }
-                                });
-                            ui.label(RichText::new("Mức nén").color(MUTED));
-                        });
-                    });
                 });
                 let reset_scroll = search_box(ui, &mut self.filter, self.confirm.is_none());
                 ui.add_space(12.0);
@@ -465,10 +453,6 @@ impl eframe::App for App {
                                         if ui.add_enabled(idle, action("Đóng băng")).clicked() {
                                             confirm = Some(path.clone());
                                         }
-                                        if ui.add_enabled(idle, Button::new("Phân tích")).clicked()
-                                        {
-                                            work = Some(Work::Analyze(path.clone()));
-                                        }
                                     }));
                                 }
                             }
@@ -478,13 +462,17 @@ impl eframe::App for App {
                                 {
                                     count += 1;
                                     let occupied = entry.original.exists();
-                                    let pending = entry.pending_exists();
-                                    let status = if occupied {
+                                    let can_finish = entry.can_finish();
+                                    let can_restore = entry.can_restore();
+                                    let split_status = entry.split_status();
+                                    let status = if let Some(split) = &split_status {
+                                        format!("{split} · {}", entry.id)
+                                    } else if occupied {
                                         format!(
                                             "Đường dẫn gốc đang có dữ liệu · {}",
                                             entry.id
                                         )
-                                    } else if pending {
+                                    } else if can_finish {
                                         format!("{} · Còn bản gốc tạm", entry.id)
                                     } else {
                                         entry.id.clone()
@@ -500,28 +488,19 @@ impl eframe::App for App {
                                         (&before, "Trước khi nén"),
                                         (&after, "Sau khi nén"),
                                     ], |ui| {
-                                        if entry.is_app()
-                                            && ui
-                                                .add_enabled(
-                                                    idle && !occupied,
-                                                    action("Khôi phục & mở"),
-                                                )
-                                                .clicked()
-                                        {
-                                            work = Some(Work::Restore(entry.id.clone(), true));
-                                        }
                                         if ui
                                             .add_enabled(
-                                                idle && !occupied,
-                                                Button::new("Khôi phục"),
+                                                idle && can_restore,
+                                                action("Khôi phục"),
                                             )
                                             .clicked()
                                         {
-                                            work = Some(Work::Restore(entry.id.clone(), false));
+                                            work = Some(Work::Restore(entry.id.clone()));
                                         }
-                                        if pending && !occupied {
+                                        if can_finish {
+                                            let label = if split_status.is_some() { "Tiếp tục đóng băng" } else { "Dọn bản gốc tạm" };
                                             if ui
-                                                .add_enabled(idle, Button::new("Dọn bản gốc tạm"))
+                                                .add_enabled(idle, Button::new(label))
                                                 .on_hover_text("Kiểm tra bản lưu rồi tiếp tục tác vụ đóng băng.")
                                                 .clicked()
                                             {
@@ -549,29 +528,48 @@ impl eframe::App for App {
                 if let Some(work) = work {
                     self.run(work, ctx);
                 }
-                if confirm.is_some() {
-                    self.confirm = confirm;
+                if let Some(path) = confirm {
+                    self.confirm = Some(FreezeRequest { path, parts: 1, level: Level::Balanced });
                 }
             });
 
-        if let Some(path) = self.confirm.clone() {
+        if let Some(request) = self.confirm.as_mut() {
             let modal = egui::Modal::new(egui::Id::new("confirm-freeze")).show(ctx, |ui| {
                 ui.set_max_width(450.0);
-                ui.heading(format!("Đóng băng {}?", title(&path)));
-                ui.label(RichText::new(path.display().to_string()).color(MUTED));
+                ui.heading(format!("Đóng băng {}?", title(&request.path)));
+                ui.label(RichText::new(request.path.display().to_string()).color(MUTED));
                 ui.add_space(8.0);
-                ui.label("AppFreeze sẽ dọn thư mục gốc sau khi kiểm tra bản lưu. Hãy thoát ứng dụng và trình cập nhật trước khi tiếp tục.");
+                egui::Grid::new("freeze-options").spacing([16.0, 8.0]).show(ui, |ui| {
+                    ui.label("Mức nén");
+                    egui::ComboBox::from_id_salt("zstd-level")
+                        .selected_text(request.level.label())
+                        .show_ui(ui, |ui| {
+                            for level in Level::ALL {
+                                ui.selectable_value(&mut request.level, level, level.label());
+                            }
+                        });
+                    ui.end_row();
+                    ui.label("Số phần");
+                    ui.add(egui::DragValue::new(&mut request.parts).range(1..=64));
+                    ui.end_row();
+                });
+                if request.parts == 1 {
+                    ui.label("Tạo một bản lưu. AppFreeze dọn thư mục gốc sau khi xác minh.");
+                } else {
+                    ui.label("Chia theo tệp. AppFreeze xác minh và dọn từng phần trước khi nén phần kế tiếp. Bạn có thể tiếp tục hoặc ghép lại một bản lưu bị gián đoạn.");
+                }
+                ui.label("Hãy thoát ứng dụng và trình cập nhật trước khi tiếp tục.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| (ui.button("Huỷ").clicked(), ui.add(action("Đóng băng")).clicked())).inner
             });
             let (cancel, freeze) = modal.inner;
-            if cancel || freeze || modal.should_close() {
-                self.confirm = None;
-            }
             if freeze {
-                self.run(Work::Freeze(path), ctx);
+                let request = self.confirm.take().unwrap();
+                self.run(Work::Freeze(request), ctx);
                 self.tab = Tab::Archived;
                 self.filter.clear();
+            } else if cancel || modal.should_close() {
+                self.confirm = None;
             }
         }
     }

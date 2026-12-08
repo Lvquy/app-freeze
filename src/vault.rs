@@ -1,3 +1,6 @@
+#[path = "multipart.rs"]
+mod multipart;
+
 use crate::{freeze_control::FreezeControl, inventory::Inventory, macos};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -30,6 +33,8 @@ pub struct Entry {
     pub device: u64,
     pub inode: u64,
     pub signed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<multipart::Split>,
 }
 
 impl Entry {
@@ -41,9 +46,51 @@ impl Entry {
         fs::symlink_metadata(self.pending()).is_ok()
     }
 
+    pub fn split_status(&self) -> Option<String> {
+        let split = self.split.as_ref()?;
+        let count = split.parts.iter().filter(|part| part.archived()).count();
+        Some(if split.restoring {
+            format!(
+                "Đang khôi phục · còn {count}/{} phần trong kho",
+                split.parts.len()
+            )
+        } else if split.frozen {
+            format!("{} phần", split.parts.len())
+        } else {
+            format!("Đóng băng dở · {count}/{} phần", split.parts.len())
+        })
+    }
+
+    pub fn can_finish(&self) -> bool {
+        match &self.split {
+            Some(split) => !split.frozen && !split.restoring,
+            None => self.pending_exists(),
+        }
+    }
+
+    pub fn can_restore(&self) -> bool {
+        !self.original.exists()
+            || self.split.as_ref().is_some_and(|_| {
+                !self.pending_exists() && multipart::is_original(self, &self.original)
+            })
+    }
+
+    pub fn counts_towards_savings(&self) -> bool {
+        !self.original.exists()
+            && match &self.split {
+                Some(split) => split.frozen && !split.restoring,
+                None => !self.pending_exists(),
+            }
+    }
+
     fn pending(&self) -> PathBuf {
+        let suffix = if self.split.is_some() && self.is_app() {
+            ".pending.app"
+        } else {
+            ".pending"
+        };
         self.original
-            .with_file_name(format!(".appfreeze-{}.pending", self.id))
+            .with_file_name(format!(".appfreeze-{}{suffix}", self.id))
     }
 }
 
@@ -108,7 +155,7 @@ impl Vault {
             .with_context(|| format!("Không đọc được bản lưu {id}"))?;
         ensure!(
             entry.id == id
-                && entry.version == 1
+                && matches!((entry.version, &entry.split), (1, None) | (2, Some(_)))
                 && entry.original.is_absolute()
                 && entry.original.parent().is_some()
                 && entry.original.components().all(|part| matches!(
@@ -117,7 +164,26 @@ impl Vault {
                 )),
             "Manifest của {id} không hợp lệ."
         );
+        if let Some(split) = &entry.split {
+            split.check()?;
+        }
         Ok(entry)
+    }
+
+    pub fn freeze_parts(
+        &self,
+        requested: &Path,
+        parts: usize,
+        level: i32,
+        threads: u32,
+        progress: Progress<'_>,
+        control: Option<&FreezeControl>,
+    ) -> Result<(Entry, Option<String>)> {
+        if parts == 1 {
+            return self.freeze(requested, level, threads, progress, control);
+        }
+        let _lock = self.lock()?;
+        self.freeze_split(requested, parts, level, threads, progress, control)
     }
 
     pub fn freeze(
@@ -194,6 +260,7 @@ impl Vault {
             device: meta.dev(),
             inode: meta.ino(),
             signed,
+            split: None,
         };
         let mut manifest = File::create(work.path().join(MANIFEST))?;
         serde_json::to_writer_pretty(&mut manifest, &entry)?;
@@ -243,6 +310,10 @@ impl Vault {
     pub fn verify(&self, id: &str, progress: Progress<'_>) -> Result<Entry> {
         let _lock = self.lock()?;
         let entry = self.entry(id)?;
+        if entry.split.is_some() {
+            self.verify_split(&entry, progress)?;
+            return Ok(entry);
+        }
         let archive = self.root.join(id).join(ARCHIVE);
         check_archive(&entry, &archive, progress)?;
         verify_tar(
@@ -255,9 +326,27 @@ impl Vault {
         Ok(entry)
     }
 
-    pub fn finish_freeze(&self, id: &str, progress: Progress<'_>) -> Result<Entry> {
+    pub fn finish_freeze(
+        &self,
+        id: &str,
+        progress: Progress<'_>,
+        control: Option<&FreezeControl>,
+    ) -> Result<Entry> {
         let _lock = self.lock()?;
         let entry = self.entry(id)?;
+        if entry.split.is_some() {
+            return self
+                .finish_split(entry, progress, control)
+                .map_err(|error| {
+                    if error.is::<crate::freeze_control::FreezeCancelled>() {
+                        anyhow::anyhow!(
+                            "Đã dừng. Bạn có thể tiếp tục hoặc khôi phục các phần trong Bản lưu."
+                        )
+                    } else {
+                        error.context("Bản lưu đang dở vẫn có thể tiếp tục hoặc khôi phục")
+                    }
+                });
+        }
         ensure!(entry.pending_exists(), "Không có bản gốc tạm cần dọn.");
         ensure!(
             matches!(fs::symlink_metadata(&entry.original), Err(e) if e.kind() == io::ErrorKind::NotFound),
@@ -286,6 +375,9 @@ impl Vault {
     ) -> Result<(Entry, Option<String>)> {
         let _lock = self.lock()?;
         let entry = self.entry(id)?;
+        if entry.split.is_some() {
+            return self.restore_split(entry, launch, progress);
+        }
         let destination = &entry.original;
         ensure!(!launch || entry.is_app(), "Chỉ mở trực tiếp được gói .app.");
         ensure!(
@@ -310,29 +402,7 @@ impl Vault {
         );
         let staging = temporary(parent, ".appfreeze-restore-")?;
         progress("Đang giải nén", 0, 0);
-        let log = tempfile::tempfile()?;
-        archive.rewind()?;
-        let mut decoder = zstd::stream::read::Decoder::new(archive)?;
-        let mut extractor = tar()
-            .args(["-xpf", "-", "--mac-metadata", "--fflags", "--safe-writes"])
-            .arg("-C")
-            .arg(staging.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(log.try_clone()?)
-            .spawn()?;
-        let copied = io::copy(&mut decoder, &mut extractor.stdin.take().unwrap());
-        let status = extractor.wait()?;
-        tar_status(status, log)?;
-        match copied {
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
-                // tar may exit normally after its end marker, before reading the padding.
-                io::copy(&mut decoder, &mut io::sink())?;
-            }
-            result => {
-                result?;
-            }
-        }
+        extract(&mut archive, staging.path(), false)?;
         let restored = staging.path().join(destination.file_name().unwrap());
         ensure!(
             fs::symlink_metadata(&restored)?.is_dir(),
@@ -485,14 +555,8 @@ fn pack(
     progress: Progress<'_>,
     control: Option<&FreezeControl>,
 ) -> Result<(blake3::Hash, blake3::Hash)> {
-    let file = BufWriter::new(File::create(archive)?);
-    let mut encoder = zstd::stream::write::Encoder::new(HashWriter::new(file), level)?;
-    encoder.include_checksum(true)?;
-    if threads > 1 {
-        encoder.multithread(threads)?;
-    }
-    let log = tempfile::tempfile()?;
-    let mut child = tar()
+    let mut command = tar();
+    command
         .args([
             "-cf",
             "-",
@@ -503,7 +567,28 @@ fn pack(
         .arg("-C")
         .arg(path.parent().unwrap())
         .arg("--")
-        .arg(path.file_name().unwrap())
+        .arg(path.file_name().unwrap());
+    pack_command(command, archive, level, threads, logical, progress, control)
+}
+
+fn pack_command(
+    mut command: Command,
+    archive: &Path,
+    level: i32,
+    threads: u32,
+    logical: u64,
+    progress: Progress<'_>,
+    control: Option<&FreezeControl>,
+) -> Result<(blake3::Hash, blake3::Hash)> {
+    let file = BufWriter::new(File::create(archive)?);
+    let budget = fs2::available_space(archive.parent().unwrap())?.saturating_sub(16 * 1024 * 1024);
+    let mut encoder = zstd::stream::write::Encoder::new(HashWriter::new(file, budget), level)?;
+    encoder.include_checksum(true)?;
+    if threads > 1 {
+        encoder.multithread(threads)?;
+    }
+    let log = tempfile::tempfile()?;
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(log.try_clone()?)
@@ -523,6 +608,37 @@ fn pack(
     compressed.inner.flush()?;
     compressed.inner.get_ref().sync_all()?;
     Ok((tar_hash, compressed.hash.finalize()))
+}
+
+fn extract(archive: &mut File, destination: &Path, keep_existing: bool) -> Result<()> {
+    let log = tempfile::tempfile()?;
+    archive.rewind()?;
+    let mut decoder = zstd::stream::read::Decoder::new(archive)?;
+    let mut command = tar();
+    command.args(["-xpf", "-", "--mac-metadata", "--fflags", "--safe-writes"]);
+    if keep_existing {
+        command.arg("-k");
+    }
+    let mut extractor = command
+        .arg("-C")
+        .arg(destination)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log.try_clone()?)
+        .spawn()?;
+    let copied = io::copy(&mut decoder, &mut extractor.stdin.take().unwrap());
+    let status = extractor.wait()?;
+    tar_status(status, log)?;
+    match copied {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+            // tar may exit normally after its end marker, before reading the padding.
+            io::copy(&mut decoder, &mut io::sink())?;
+        }
+        result => {
+            result?;
+        }
+    }
+    Ok(())
 }
 
 fn tar_status(status: std::process::ExitStatus, mut log: File) -> Result<()> {
@@ -567,21 +683,25 @@ fn verify_tar(
 }
 
 fn check_archive(entry: &Entry, path: &Path, progress: Progress<'_>) -> Result<File> {
+    check_data(path, entry.packed, &entry.archive_hash, progress)
+}
+
+fn check_data(path: &Path, packed: u64, hash: &str, progress: Progress<'_>) -> Result<File> {
     let mut archive = open_file(path)?;
     ensure!(
-        archive.metadata()?.len() == entry.packed,
+        archive.metadata()?.len() == packed,
         "Kích thước bản lưu không khớp."
     );
     let digest = stream(
         &mut archive,
         io::sink(),
         "Đang kiểm tra bản lưu",
-        entry.packed,
+        packed,
         progress,
         None,
     )?;
     ensure!(
-        digest.to_hex().as_str() == entry.archive_hash,
+        digest.to_hex().as_str() == hash,
         "Checksum BLAKE3 của bản lưu không khớp."
     );
     Ok(archive)
@@ -618,13 +738,15 @@ fn stream(
 
 struct HashWriter<W> {
     inner: W,
+    remaining: u64,
     hash: blake3::Hasher,
 }
 
 impl<W> HashWriter<W> {
-    fn new(inner: W) -> Self {
+    fn new(inner: W, remaining: u64) -> Self {
         Self {
             inner,
+            remaining,
             hash: blake3::Hasher::new(),
         }
     }
@@ -632,7 +754,11 @@ impl<W> HashWriter<W> {
 
 impl<W: Write> Write for HashWriter<W> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
         let written = self.inner.write(data)?;
+        self.remaining -= written as u64;
         self.hash.update(&data[..written]);
         Ok(written)
     }

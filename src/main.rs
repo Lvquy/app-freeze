@@ -28,12 +28,6 @@ enum Action {
     Gui,
     /// Liệt kê ứng dụng trong /Applications và ~/Applications
     Scan,
-    /// Lấy mẫu để ước tính dung lượng sau nén
-    Analyze {
-        path: PathBuf,
-        #[arg(long, value_enum, default_value_t = Level::Balanced)]
-        level: Level,
-    },
     /// Tạo bản lưu đã xác minh và dọn thư mục gốc
     Freeze {
         path: PathBuf,
@@ -45,6 +39,9 @@ enum Action {
         /// Số luồng nén Zstandard
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16))]
         threads: Option<u32>,
+        /// Số phần độc lập, từ 1 đến 64
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+        parts: u32,
     },
     /// Liệt kê các bản lưu trong kho
     List,
@@ -120,20 +117,16 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Action::Analyze { path, level } => {
-            let path = vault::checked_source(&path)?;
-            let estimate = inventory::Inventory::scan(&path)?.estimate(level.value())?;
-            println!("{}", estimate_text(&estimate));
-            Ok(())
-        }
         Action::Freeze {
             path,
             yes: _,
             level,
             threads,
+            parts,
         } => {
-            let (entry, warning) = Vault::open(&vault_path)?.freeze(
+            let (entry, warning) = Vault::open(&vault_path)?.freeze_parts(
                 &path,
+                parts as usize,
                 level.value(),
                 threads.unwrap_or_else(default_threads),
                 &progress,
@@ -172,7 +165,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         Action::FinishFreeze { id } => {
-            let entry = Vault::open(&vault_path)?.finish_freeze(&id, &progress)?;
+            let entry = Vault::open(&vault_path)?.finish_freeze(&id, &progress, None)?;
             println!("Đã hoàn tất đóng băng {}", entry.original.display());
             Ok(())
         }
@@ -237,14 +230,4 @@ fn size(bytes: u64) -> String {
 
 fn default_threads() -> u32 {
     std::thread::available_parallelism().map_or(1, |count| count.get().min(4) as u32)
-}
-
-fn estimate_text(estimate: &inventory::Estimate) -> String {
-    format!(
-        "Dữ liệu {} · Dung lượng trên ổ {} · Bản nén ước tính {} · Đã đọc {}",
-        size(estimate.logical),
-        size(estimate.allocated),
-        size(estimate.packed),
-        size(estimate.sampled)
-    )
 }

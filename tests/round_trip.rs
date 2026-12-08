@@ -36,6 +36,15 @@ fn freeze(vault: &Path, source: &Path) -> String {
 
 #[test]
 fn signed_app_round_trips_with_macos_metadata() {
+    signed_round_trip(1);
+}
+
+#[test]
+fn signed_app_round_trips_in_two_parts() {
+    signed_round_trip(2);
+}
+
+fn signed_round_trip(parts: usize) {
     let fixture = tempfile::tempdir().unwrap();
     let vault = fixture.path().join("vault");
     let app = fixture.path().join("Bản thử nghiệm.app");
@@ -76,11 +85,30 @@ fn signed_app_round_trips_with_macos_metadata() {
     );
     let mode = fs::metadata(&executable).unwrap().permissions().mode();
 
-    let id = freeze(&vault, &app);
+    let id = if parts == 1 {
+        freeze(&vault, &app)
+    } else {
+        success(
+            cli(&vault)
+                .arg("freeze")
+                .arg(&app)
+                .args(["--yes", "--parts", "2"])
+                .output()
+                .unwrap(),
+        )
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+    };
     assert!(!app.exists());
     let record: Value =
         serde_json::from_slice(&fs::read(vault.join(&id).join("manifest.json")).unwrap()).unwrap();
     assert_eq!(record["signed"], true);
+    if parts == 2 {
+        assert!(vault.join(&id).join("part-01.tar.zst").is_file());
+        assert!(vault.join(&id).join("part-02.tar.zst").is_file());
+    }
     let icon = image::open(vault.join(&id).join("icon.png"))
         .unwrap()
         .into_rgba8();
